@@ -1,8 +1,10 @@
 ﻿using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
 using System.Reflection.Emit;
+using System.Runtime.CompilerServices;
 using BepInEx;
 using BepInEx.Configuration;
 using BepInEx.Logging;
@@ -11,7 +13,7 @@ using UnityEngine;
 
 namespace NoDeleteSave;
 
-[BepInPlugin("doggielicc.nodeletesave", "NoDeleteSave", "1.0.0.0")]
+[BepInPlugin(PluginInfo.PLUGIN_GUID, PluginInfo.PLUGIN_NAME, PluginInfo.PLUGIN_VERSION)]
 [BepInProcess("CasualtiesUnknown.exe")]
 public class NDSPlugin : BaseUnityPlugin
 {
@@ -23,7 +25,7 @@ public class NDSPlugin : BaseUnityPlugin
     private void Awake()
     {
         Logger = base.Logger;
-        Logger.LogInfo("Plugin NoDeleteSave is loaded!");
+        LogAndConsoleAlert("Plugin NoDeleteSave is loaded!");
         configDeleteOnDeath = Config.Bind(
             "General",
             "DeleteOnDeath",
@@ -36,7 +38,22 @@ public class NDSPlugin : BaseUnityPlugin
             true,
             "Whether or not to automatically save the game when choosing to continue your run"
         );
-        Harmony.CreateAndPatchAll(Assembly.GetExecutingAssembly(), "doggielicc.nodeletesave");
+        Harmony.CreateAndPatchAll(Assembly.GetExecutingAssembly(), PluginInfo.PLUGIN_GUID);
+    }
+
+    public static void LogAndConsoleAlert(string message)
+    {
+        Logger.LogInfo(message);
+        if (ConsoleScript.instance != null)
+            ConsoleScript.instance.ExecuteCommand("log [NoDeleteSave] " + message);
+    }
+
+    [HarmonyReversePatch]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public static void BaseStartCoroutine(MonoBehaviour instance, IEnumerator coroutine)
+    {
+        Logger.LogInfo("called base.StartCoroutine...");
+        instance.StartCoroutine(coroutine);
     }
 
     [HarmonyPatch(typeof(SaveSystem), nameof(SaveSystem.TryLoadGame))]
@@ -59,13 +76,30 @@ public class NDSPlugin : BaseUnityPlugin
     [HarmonyPatch(typeof(WorldGeneration), nameof(WorldGeneration.ContinueRun))]
     public static class ContinueRun_Patch
     {
-        static void Prefix()
+        static bool Prefix(WorldGeneration __instance)
         {
-            if (configSaveOnContinueRun.Value)
+            if (
+                configSaveOnContinueRun.Value
+                && !__instance.doingRegen
+                && !__instance.generatingWorld
+                && __instance.worldExists
+                && PlayerCamera.main.body.transform.position.y
+                    < (float)(-(float)((ulong)__instance.halfHeight)) + 3.1f
+            )
             {
+                __instance.body.forceWalk = false;
+                __instance.savePanel.SetActive(false);
+                PlayerPrefs.SetInt(
+                    "deepestlayer",
+                    Math.Max(__instance.biomeDepth + 1, PlayerPrefs.GetInt("deepestlayer"))
+                );
+                __instance.IncreaseDepthByLayer();
                 SaveSystem.SaveGame();
-                Logger.LogInfo("Saved game on continue run");
+                LogAndConsoleAlert("Saved game on continue run");
+                BaseStartCoroutine(__instance, __instance.RegenerateWorld(false));
+                return true;
             }
+            return false;
         }
     }
 
@@ -84,11 +118,11 @@ public class NDSPlugin : BaseUnityPlugin
                 try
                 {
                     File.Delete(Application.persistentDataPath + "\\save.sv");
-                    Logger.LogInfo("Deleted save.sv on death");
+                    LogAndConsoleAlert("Deleted save.sv on death");
                 }
                 catch (Exception e)
                 {
-                    Logger.LogError($"Unable to delete save on death: {e}");
+                    LogAndConsoleAlert($"Unable to delete save on death: {e}");
                 }
                 handledDeath = true;
             }
